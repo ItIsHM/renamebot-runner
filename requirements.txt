@@ -1,0 +1,4 @@
+pyrofork==2.3.69
+TgCrypto==1.2.5
+aiohttp==3.14.5
+pillow==13.0.0
