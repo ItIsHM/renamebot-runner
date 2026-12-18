@@ -474,7 +474,85 @@ def human(n):
 
 def hms(s):
     s = int(s)
+    if s >= 3600:
+        return f'{s // 3600}h {s % 3600 // 60:02d}m {s % 60:02d}s'
     return f'{s // 60}m {s % 60:02d}s' if s >= 60 else f'{s}s'
+
+
+def sysline():
+    try:
+        return f'🖥 CPU {round(state["cpu"])}% · RAM {human(mem()[0])} / {human(mem()[1])}'
+    except Exception:
+        return ''
+
+
+VCODEC = {'h264': 'H.264', 'hevc': 'HEVC', 'av1': 'AV1', 'vp9': 'VP9', 'mpeg4': 'MPEG-4', 'mpeg2video': 'MPEG-2'}
+
+
+def src_info(path):
+    """(text, dims) about a downloaded video: resolution, codec, bit depth, fps, duration, tracks, size, bitrate."""
+    try:
+        import subprocess
+        r = subprocess.run([FFPROBE, '-v', 'error', '-show_streams', '-show_format', '-of', 'json', path],
+                           capture_output=True, timeout=60)
+        j = json.loads(r.stdout or b'{}')
+        ss, fm = j.get('streams') or [], j.get('format') or {}
+        v = next((x for x in ss if x.get('codec_type') == 'video' and not (x.get('disposition') or {}).get('attached_pic')), None)
+        na = sum(1 for x in ss if x.get('codec_type') == 'audio')
+        ns = sum(1 for x in ss if x.get('codec_type') == 'subtitle')
+        dur = float(fm.get('duration') or 0)
+        size = os.path.getsize(path)
+        kb = int(fm.get('bit_rate') or 0) // 1000 or (int(size * 8 / dur / 1000) if dur else 0)
+        line1 = ''
+        dims = {}
+        if v:
+            w, h = int(v.get('width') or 0), int(v.get('height') or 0)
+            dims = {'w': w, 'h': h}
+            try:
+                n_, d_ = (v.get('avg_frame_rate') or v.get('r_frame_rate') or '0/1').split('/')
+                fps = float(n_) / float(d_ or 1)
+            except Exception:
+                fps = 0
+            bit = ' 10bit' if '10' in (v.get('pix_fmt') or '') else ''
+            line1 = f'🎞 {w}x{h} · {VCODEC.get(v.get("codec_name"), (v.get("codec_name") or "?").upper())}{bit}' + \
+                    (f' · {fps:.3f}'.rstrip('0').rstrip('.') + ' fps' if fps else '') + (f' · ⏱ {hms(dur)}' if dur else '')
+        line2 = f'🔊 {na} audio · 💬 {ns} sub · 📦 {human(size)}' + (f' · {kb:,} kbps' if kb else '')
+        return '\n'.join(x for x in (line1, line2) if x), dims
+    except Exception:
+        traceback.print_exc()
+        return '', {}
+
+
+def out_dims(dims, res):
+    w, h = dims.get('w') or 0, dims.get('h') or 0
+    if not w or not h:
+        return ''
+    ow = min(CONV_W[res], w)
+    oh = int(round(h * ow / w / 2) * 2)
+    return f'{ow}x{oh}'
+
+
+def shrink_render(c, chat, mid, head, big, small, phase):
+    """live progress for shrink_video: head (list of lines), source size, output path, phase line (list, mutable)."""
+    last = [0.0]
+
+    async def sprog(cur, dur, speed, el):
+        now = time.time()
+        if now - last[0] < 5:
+            return
+        last[0] = now
+        pct = min(cur * 100 / dur, 100) if dur else 0
+        rate = cur / el if el > 0 else 0
+        eta = (dur - cur) / rate if rate else 0
+        sz = os.path.getsize(small) if os.path.exists(small) else 0
+        est = f' (~{human(sz * dur / cur)} aavum)' if cur > 30 and dur else ''
+        state['speed'] = f'⚙️ {speed}'
+        text = '\n'.join([*head, '', f'⚠️ {human(big)} aayi (2 GB-il kooduthal)', phase[0],
+                          f'{pbar(pct)} {pct:.1f}%', f'⏱ {hms(cur)} / {hms(dur)} · ⚡ {speed or "?"}',
+                          f'⌛ {hms(el)} kazhinju · ⏳ {hms(eta)} baaki', f'💾 Output: {human(sz)}{est}', sysline()])
+        state['progress'] = text
+        await edit(c, chat, mid, text)
+    return sprog
 
 
 def pbar(pct, n=20):
@@ -507,7 +585,7 @@ class Progress:
         else:
             state['speed'] = f'{self.phase.split()[0]} {human(speed)}/s'
             view['main'] = (f'📁 {self.head}\n\n{self.phase}\n{bar}\n'
-                            f'{human(cur)} / {human(total)}\n⚡ {human(speed)}/s · ⏳ {hms(eta)}')
+                            f'{human(cur)} / {human(total)}\n⚡ {human(speed)}/s · ⌛ {hms(now - self.t0)} · ⏳ {hms(eta)} baaki\n{sysline()}')
         if now - view['last'] < 4 and cur < total:
             return
         view['last'] = now
@@ -1478,8 +1556,10 @@ async def run_convert(job):
                     else:
                         await fetch(c, chat, it, path, Progress(c, chat, mid, head, '📥 Downloading'))
                 src_size = os.path.getsize(path)
+                sinfo, sdims = await asyncio.get_running_loop().run_in_executor(None, src_info, path)
                 last = [0.0]
                 q = ' + '.join(f'{r}p' for r in need)
+                await edit(c, chat, mid, f'📁 {fn}\n{sinfo}\n\n🔍 Encode start cheyyunnu…')
                 await edit(c, chat, mid, f'📁 {fn}\n\n🔍 File check cheyyunnu…\n⚙️ {q} oru pass-il encode aakkum ({codec.upper()} veryfast)')
 
                 async def eprog(i):
@@ -1494,16 +1574,19 @@ async def run_convert(job):
                     state['speed'] = f'⚙️ {i["speed"]}'
                     fr = f'{int(i["frame"]):,}' if i['frame'].isdigit() else '?'
                     tf = f' / {i["total_frames"]:,}' if i['total_frames'] else ''
-                    lines = [f'📁 {fn}', f'📦 Source: {human(src_size)}', '',
+                    lines = [f'📁 {fn}', f'📥 Source:', sinfo or f'📦 {human(src_size)}', '',
                              f'⚙️ Encoding {q} · oru pass ({codec.upper()} veryfast)',
                              f'{pbar(pct)} {pct:.1f}%',
                              f'🎞 Frame {fr}{tf} · {i["fps"] or "?"} fps · ⚡ {i["speed"] or "?"}',
                              f'⏱ {hms(cur)} / {hms(dur)} · ⌛ {hms(el)} kazhinju · ⏳ {hms(eta)} baaki',
                              f'🖥 CPU {round(state["cpu"])}% · RAM {human(mem()[0])}', '']
+                    lines.append('📤 Output:')
                     for r in need:
                         sz = i['sizes'].get(r, 0)
                         est = f' (~{human(sz * dur / cur)} aavum)' if cur > 30 and dur else ''
-                        lines.append(f'🎬 {r}p: {human(sz)}{est}')
+                        od = out_dims(sdims, r)
+                        warn = ' ⚠️ 2 GB kadakkum, x265 compress aakum' if cur > 30 and dur and sz * dur / cur > TG_MAX else ''
+                        lines.append(f'🎬 {r}p{f" ({od})" if od else ""} {codec.upper()}: {human(sz)}{est}{warn}')
                     lines += ['', '📤 Encode kazhinjal ' + ', '.join(f'{r}p' for r in need) + ' orennam orennam upload aakum']
                     text = '\n'.join(lines)
                     state['progress'] = text
@@ -1544,6 +1627,24 @@ async def run_convert(job):
             view['next'] = view['next'].strip()
             attempt = 0
             try:
+                if os.path.getsize(out) > TG_MAX:
+                    big = os.path.getsize(out)
+                    small = os.path.splitext(out)[0] + '_x265' + os.path.splitext(out)[1]
+                    phase = ['']
+                    head = [f'📁 {name}', f'🎬 {res}p']
+                    sprog = shrink_render(c, chat, mid, head, big, small, phase)
+                    await edit(c, chat, mid, f'📁 {name}\n\n⚠️ {res}p {human(big)} aayi. x265 HEVC aakki 2 GB-il thazhe compress cheyyunnu…')
+                    try:
+                        for tgt in (1900, 1780):
+                            phase[0] = f'🎞 x265 HEVC 10bit re-compress → ~{tgt} MB (same resolution)'
+                            await shrink_video(out, small, tgt, sprog, 'video')
+                            if os.path.getsize(small) <= TG_MAX:
+                                break
+                        os.replace(small, out)
+                    except Exception:
+                        traceback.print_exc()
+                        if os.path.exists(small):
+                            os.remove(small)
                 while True:
                     try:
                         cap = f'<b>{html.escape(name)}</b>'
@@ -1658,12 +1759,65 @@ def ff_duration(path):
     return float((json.loads(r.stdout or b'{}').get('format') or {}).get('duration') or 0)
 
 
-async def run_ff(args, timeout=None):
-    p = await asyncio.create_subprocess_exec(FFMPEG, '-y', '-v', 'error', '-nostdin', *args,
-                                             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-    _, err = await asyncio.wait_for(p.communicate(), timeout)
+async def run_ff(args, timeout=None, live=None):
+    """live: dict(c, chat, mid, head=[lines], label, dur, out) -> detailed progress edits every 5 s."""
+    if not live:
+        p = await asyncio.create_subprocess_exec(FFMPEG, '-y', '-v', 'error', '-nostdin', *args,
+                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(p.communicate(), timeout)
+        if p.returncode != 0:
+            raise RuntimeError('ffmpeg: ' + (err or b'').decode(errors='replace')[-300:])
+        return
+    p = await asyncio.create_subprocess_exec(FFMPEG, '-y', '-v', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', *args,
+                                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    err = bytearray()
+
+    async def drain():
+        while True:
+            b = await p.stderr.read(4096)
+            if not b:
+                break
+            err.extend(b)
+            del err[:-4000]
+
+    async def watch():
+        t0, last, kv = time.time(), 0.0, {}
+        dur = float(live.get('dur') or 0)
+        while True:
+            line = await p.stdout.readline()
+            if not line:
+                break
+            k, _, v = line.decode(errors='replace').strip().partition('=')
+            kv[k] = v
+            if k != 'progress' or time.time() - last < 5:
+                continue
+            last = time.time()
+            us = kv.get('out_time_us', '')
+            cur = int(us) / 1e6 if us.lstrip('-').isdigit() and int(us) > 0 else 0
+            el = time.time() - t0
+            pct = min(cur * 100 / dur, 100) if dur else 0
+            eta = (dur - cur) / (cur / el) if cur and el and dur else 0
+            out = live.get('out')
+            sz = os.path.getsize(out) if out and os.path.exists(out) else int(kv.get('total_size') or 0) if (kv.get('total_size') or '').isdigit() else 0
+            est = f' (~{human(sz * dur / cur)} aavum)' if cur > 30 and dur and sz else ''
+            state['speed'] = f'⚙️ {kv.get("speed", "")}'
+            text = '\n'.join(x for x in [*live.get('head', []), '', live.get('label', '⚙️ Processing'),
+                                          f'{pbar(pct)} {pct:.1f}%' if dur else None,
+                                          f'⏱ {hms(cur)}' + (f' / {hms(dur)}' if dur else '') + f' · ⚡ {(kv.get("speed") or "?").strip()}',
+                                          f'⌛ {hms(el)} kazhinju' + (f' · ⏳ {hms(eta)} baaki' if eta else ''),
+                                          f'💾 Output: {human(sz)}{est}' if sz else None, sysline() or None] if x is not None)
+            state['progress'] = text
+            await edit(live['c'], live['chat'], live['mid'], text)
+    dt = asyncio.create_task(drain())
+    try:
+        await asyncio.wait_for(watch(), timeout)
+    except asyncio.TimeoutError:
+        p.kill()
+        raise RuntimeError('ffmpeg timeout')
+    await p.wait()
+    await dt
     if p.returncode != 0:
-        raise RuntimeError('ffmpeg: ' + (err or b'').decode(errors='replace')[-300:])
+        raise RuntimeError('ffmpeg: ' + bytes(err).decode(errors='replace')[-300:])
 
 
 async def split_file(path, parts):
@@ -1902,6 +2056,8 @@ async def shrink_video(src, out, target_mb, on_prog, mode='audio'):
         cmd += ['-c:v', 'libx265', '-preset', 'faster', '-b:v', f'{vb}k',
                 '-x265-params', f'log-level=error:vbv-maxrate={int(vb * 1.5)}:vbv-bufsize={vb * 3}',
                 '-pix_fmt', 'yuv420p10le']
+    if out.lower().endswith('.mp4'):
+        cmd += ['-movflags', '+faststart'] + (['-tag:v', 'hvc1'] if mode == 'video' else [])
     cmd += ['-c:s', 'copy', out]
     p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     err = bytearray()
@@ -2003,12 +2159,19 @@ async def run_tool(job):
             view.update(main='', next='', last=0)
         await get_input(c, chat, mid, it, path, head)
         dur = await loop.run_in_executor(None, ff_duration, path)
+        sinfo, _ = await loop.run_in_executor(None, src_info, path)
+        H = [f'📁 {head}', sinfo] if sinfo else [f'📁 {head}']
+
+        def L(label, out=None, d=None):
+            return dict(c=c, chat=chat, mid=mid, head=H, label=label, dur=dur if d is None else d, out=out)
+        if op not in ('mediainfo',):
+            await edit(c, chat, mid, '\n'.join(H) + f'\n\n{title} start cheyyunnu…')
 
         if op == 'shots':
             n = max(1, min(int(a.get('n') or 6), 10))
             if not dur:
                 raise RuntimeError('duration kittiyilla')
-            await edit(c, chat, mid, f'📁 {head}\n\n📸 {n} screenshots edukkunnu…')
+            await edit(c, chat, mid, '\n'.join(H) + f'\n\n📸 {n} screenshots edukkunnu…')
             from pyrogram.types import InputMediaPhoto
             pics = []
             for i in range(n):
@@ -2018,6 +2181,7 @@ async def run_tool(job):
                              timeout=300)
                 if os.path.exists(op_):
                     pics.append((op_, hms(int(t))))
+                await edit(c, chat, mid, '\n'.join(H) + f'\n\n📸 Screenshot {i + 1}/{n}\n{pbar((i + 1) * 100 / n)} {(i + 1) * 100 / n:.0f}%\n{sysline()}')
             if not pics:
                 raise RuntimeError('screenshot edukkan pattiyilla')
             await c.send_media_group(chat, [InputMediaPhoto(p, caption=(f'{fname}' if k == 0 else '') + f'\n⏱ {tt}')
@@ -2029,16 +2193,17 @@ async def run_tool(job):
             ln = max(5, min(int(a.get('len') or 30), 120))
             st = max(0.0, dur * 0.4) if dur > ln * 2 else 0.0
             out = os.path.join(work, safe(stem) + ' (Sample).mp4')
-            await edit(c, chat, mid, f'📁 {head}\n\n🎞 {ln} sec sample undaakkunnu…')
+            await edit(c, chat, mid, '\n'.join(H) + f'\n\n🎞 {ln} sec sample undaakkunnu…')
             try:
                 await run_ff(['-ss', f'{st:.2f}', '-i', path, '-t', str(ln), '-map', '0:v:0', '-map', '0:a:0?',
                               '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-sn',
-                              '-movflags', '+faststart', '-tag:v', 'hvc1' if any(x.get('codec_name') == 'hevc' for x in await loop.run_in_executor(None, streams_of, path) if x.get('codec_type') == 'video') else 'avc1', out], timeout=600)
+                              '-movflags', '+faststart', '-tag:v', 'hvc1' if any(x.get('codec_name') == 'hevc' for x in await loop.run_in_executor(None, streams_of, path) if x.get('codec_type') == 'video') else 'avc1', out], timeout=600,
+                             live=L(f'🎞 {ln} sec sample (copy)', out, ln))
             except Exception:
                 await run_ff(['-ss', f'{st:.2f}', '-i', path, '-t', str(ln), '-map', '0:v:0', '-map', '0:a:0?',
                               '-vf', "scale='min(1280,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
                               '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-sn',
-                              '-movflags', '+faststart', out], timeout=900)
+                              '-movflags', '+faststart', out], timeout=900, live=L(f'🎞 {ln} sec sample (H.264 encode)', out, ln))
             await c.send_video(chat, out, caption=f'🎞 Sample ({ln}s) · {fname}', supports_streaming=True,
                                file_name=os.path.basename(out),
                                progress=as_fn(Progress(c, chat, mid, os.path.basename(out), '📤 Uploading')))
@@ -2064,9 +2229,9 @@ async def run_tool(job):
                     else:
                         oe, cc = SUB_OUT.get(cn, ('.mks', 'copy'))
                     out = os.path.join(work, f'{safe(stem)} - {lab}{oe}')
-                    await edit(c, chat, mid, f'📁 {head}\n\n📤 Extract: {lab}{oe}')
                     await run_ff(['-i', path, '-map', f'0:{kind}:{k}', f'-c:{kind}', cc,
-                                  *(['-vn', '-sn'] if kind == 'a' else ['-vn', '-an']), out], timeout=1800)
+                                  *(['-vn', '-sn'] if kind == 'a' else ['-vn', '-an']), out], timeout=1800,
+                                 live=L(f'📤 Extract {sent + 1}/{len(ka) + len(ks)}: {lab}{oe}', out))
                     await c.send_document(chat, out, file_name=os.path.basename(out), force_document=True,
                                           caption=f'{"🔊" if kind == "a" else "💬"} {track_label(st)}',
                                           progress=as_fn(Progress(c, chat, mid, os.path.basename(out), '📤 Uploading')))
@@ -2083,10 +2248,9 @@ async def run_tool(job):
                 raise RuntimeError('end time start-ine kaal valuthaavanam')
             name = it.get('new_name') or f'{stem} (Trim)'
             out = os.path.join(work, 'trim' + ext)
-            await edit(c, chat, mid, f'📁 {head}\n\n✂️ {hms(int(s0))} → {hms(int(e0))} cut cheyyunnu…')
             await run_ff(['-ss', f'{s0:.3f}', '-i', path, '-t', f'{e0 - s0:.3f}', '-map', '0', '-c', 'copy',
                           '-avoid_negative_ts', 'make_zero', *(['-movflags', '+faststart'] if ext.lower() in ('.mp4', '.m4v', '.mov') else []), out],
-                         timeout=1800)
+                         timeout=1800, live=L(f'✂️ {hms(int(s0))} → {hms(int(e0))} cut cheyyunnu (re-encode illa)', out, e0 - s0))
             os.remove(path)
             await send_out(c, chat, mid, out, safe(name), await file_caption(out, name), thumb, it.get('caption'), post=False)
             await edit(c, chat, mid, f'✅ Trim ayachu: {name}')
@@ -2122,8 +2286,8 @@ async def run_tool(job):
                     raise RuntimeError(f'{x.get("file_name")}: audio/subtitle alla')
             name = it.get('new_name') or stem
             out = os.path.join(work, 'merged.mkv')
-            await edit(c, chat, mid, f'📁 {head}\n\n🔗 {len(extra)} track cherkkunnu (re-encode illa)…')
-            await run_ff([*ins, *maps, '-map_chapters', '0', '-c', 'copy', *meta, out], timeout=3600)
+            await run_ff([*ins, *maps, '-map_chapters', '0', '-c', 'copy', *meta, out], timeout=3600,
+                         live=L(f'🔗 {len(extra)} track cherkkunnu (re-encode illa)', out))
             os.remove(path)
             await send_out(c, chat, mid, out, safe(name), await file_caption(out, name), thumb, it.get('caption'))
             await edit(c, chat, mid, f'✅ Merge aakki ayachu: {name}')
@@ -2137,36 +2301,39 @@ async def run_tool(job):
             xe = os.path.splitext(x.get('file_name') or '')[1] or '.mkv'
             xp = os.path.join(work, 'src' + xe)
             await get_input(c, chat, mid, x, xp, x.get('file_name') or 'audio video')
-            xa = [s_ for s_ in await loop.run_in_executor(None, streams_of, xp) if s_.get('codec_type') == 'audio']
-            if not xa:
+            xa_all = [s_ for s_ in await loop.run_in_executor(None, streams_of, xp) if s_.get('codec_type') == 'audio']
+            if not xa_all:
                 raise RuntimeError(f'{x.get("file_name")}: ithil audio track illa')
+            xk = x.get('keep_a')
+            xk = [k for k in (xk if xk is not None else range(len(xa_all))) if 0 <= k < len(xa_all)] or list(range(len(xa_all)))
+            xa = [xa_all[k] for k in xk]
+            na_main = sum(1 for s_ in await loop.run_in_executor(None, streams_of, path) if s_.get('codec_type') == 'audio')
+            mk = a.get('keep_a')
+            if mk is None:
+                mmap = ['-map', '0']
+                kept_main = na_main
+            else:
+                mk = [k for k in mk if 0 <= k < na_main]
+                mmap = ['-map', '0:v?']
+                for k in mk:
+                    mmap += ['-map', f'0:a:{k}']
+                mmap += ['-map', '0:s?', '-map', '0:t?']
+                kept_main = len(mk)
+            smap = []
+            for k in xk:
+                smap += ['-map', f'1:a:{k}']
             out = os.path.join(work, 'addaudio.mkv')
-            await edit(c, chat, mid, f'📁 {head}\n\n🔊 {len(xa)} audio track add cheyyunnu (re-encode illa)…')
-            await run_ff(['-i', path, '-i', xp, '-map', '0', '-map', '1:a', '-map_chapters', '0',
-                          '-c', 'copy', '-disposition:a', '0', '-disposition:a:0', 'default', out], timeout=3600)
+            await run_ff(['-i', path, '-i', xp, *mmap, *smap, '-map_chapters', '0',
+                          '-c', 'copy', '-disposition:a', '0', '-disposition:a:0', 'default', out], timeout=3600,
+                         live=L(f'🔊 Main-il {kept_main} audio nilkkum + {len(xa)} puthiya audio add cheyyunnu (re-encode illa)', out))
             os.remove(path)
             os.remove(xp)
             if os.path.getsize(out) > TG_MAX:
                 # over the 2 GB bot limit: re-encode the video at its own resolution to fit under 2 GB
                 big = os.path.getsize(out)
                 small = os.path.join(work, 'addaudio_small.mkv')
-                last = [0.0]
                 phase = ['']
-
-                async def sprog(cur, dur, speed, el):
-                    now = time.time()
-                    if now - last[0] < 6:
-                        return
-                    last[0] = now
-                    pct = min(cur * 100 / dur, 100) if dur else 0
-                    rate = cur / el if el > 0 else 0
-                    eta = (dur - cur) / rate if rate else 0
-                    sz = os.path.getsize(small) if os.path.exists(small) else 0
-                    state['speed'] = f'⚙️ {speed}'
-                    text = (f'📁 {head}\n\n⚙️ {human(big)} aayi (2 GB-il kooduthal). {phase[0]}\n'
-                            f'{pbar(pct)} {pct:.1f}%\n{hms(cur)} / {hms(dur)} · ⚡ {speed} · ⏳ {hms(eta)}\n💾 {human(sz)}')
-                    state['progress'] = text
-                    await edit(c, chat, mid, text)
+                sprog = shrink_render(c, chat, mid, H, big, small, phase)
                 await edit(c, chat, mid, f'📁 {head}\n\n⚙️ {human(big)} aayi. Aadyam audio mathram compress cheyyunnu (video thodilla)…')
                 done_ok = False
                 try:
@@ -2177,7 +2344,7 @@ async def run_tool(job):
                     print('audio shrink:', e)
                 if not done_ok:
                     for tgt in (1900, 1780):
-                        phase[0] = '🎞 HEVC encode (same resolution, good quality)'
+                        phase[0] = f'🎞 x265 HEVC 10bit encode → ~{tgt} MB (same resolution)'
                         await shrink_video(out, small, tgt, sprog, 'video')
                         if os.path.getsize(small) <= TG_MAX:
                             break
