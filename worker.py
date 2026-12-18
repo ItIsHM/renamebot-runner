@@ -1911,14 +1911,33 @@ async def split_file(path, parts):
     return outs
 
 
+async def tg_retry(make, tries=3, what='upload'):
+    """run a Telegram call again on a break (-503 timeout, network); flood waits are waited out (2026-12-19)."""
+    att = 0
+    while True:
+        try:
+            return await make()
+        except FloodWait as fw:
+            await asyncio.sleep(int(fw.value) + 5)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            att += 1
+            if att >= tries:
+                raise
+            print(f'{what} retry {att}/{tries - 1}:', e)
+            traceback.print_exc()
+            await asyncio.sleep(10)
+
+
 async def send_out(c, chat, mid, out, name, cap, thumb, tpl=None, post=True):
     """upload one finished file; over ~1.9 GB it is cut into parts (no re-encode), each under the 2 GB limit."""
     ext = os.path.splitext(out)[1]
     size = os.path.getsize(out)
     if size <= TG_MAX:
         fname = name + ext
-        m = await c.send_document(chat, out, thumb=thumb, file_name=fname, caption=cap, parse_mode=ParseMode.HTML,
-                                  force_document=True, progress=as_fn(Progress(c, chat, mid, fname, '📤 Uploading')))
+        m = await tg_retry(lambda: c.send_document(chat, out, thumb=thumb, file_name=fname, caption=cap, parse_mode=ParseMode.HTML,
+                                  force_document=True, progress=as_fn(Progress(c, chat, mid, fname, '📤 Uploading'))))
         if post:
             await autopost(c, m)
         return
@@ -1945,9 +1964,9 @@ async def send_out(c, chat, mid, out, name, cap, thumb, tpl=None, post=True):
                 except Exception:
                     traceback.print_exc()
             pcap = f'{pcap}\n\n📦 Part {i}/{len(parts)}' if pcap else f'<b>{html.escape(pname)}</b>'
-            m = await c.send_document(chat, pth, thumb=thumb, file_name=pname + ext, caption=pcap,
+            m = await tg_retry(lambda: c.send_document(chat, pth, thumb=thumb, file_name=pname + ext, caption=pcap,
                                       parse_mode=ParseMode.HTML, force_document=True,
-                                      progress=as_fn(Progress(c, chat, mid, pname + ext, '📤 Uploading')))
+                                      progress=as_fn(Progress(c, chat, mid, pname + ext, '📤 Uploading'))))
             if post:
                 await autopost(c, m)
             os.remove(pth)
@@ -2218,7 +2237,7 @@ async def run_tool(job):
 
         if op == 'mediainfo':
             hp = os.path.join(work, 'head' + ext)
-            size = await head_file(c, chat, it, hp)
+            size = await tg_retry(lambda: head_file(c, chat, it, hp), what='mediainfo read')
             txt = await loop.run_in_executor(None, media_info, hp, fname, size)
             if not txt:  # header not at the start (mp4): read the whole file
                 await get_input(c, chat, mid, it, path, head)
@@ -2241,10 +2260,12 @@ async def run_tool(job):
             p2.muted = True
 
             async def get_src():
-                if x0.get('url'):
-                    await url_download(x0['url'], xp0, p2)
-                else:
-                    await fetch(c, chat, x0, xp0, p2)
+                async def once():
+                    if x0.get('url'):
+                        await url_download(x0['url'], xp0, p2)
+                    else:
+                        await fetch(c, chat, x0, xp0, p2)
+                await tg_retry(once, what='second video download')
                 open(xp0 + '.ok', 'w').close()
             await asyncio.gather(get_input(c, chat, mid, it, path, head), get_src())
             view.update(main='', next='', last=0)
@@ -2275,8 +2296,8 @@ async def run_tool(job):
                 await edit(c, chat, mid, '\n'.join(H) + f'\n\n📸 Screenshot {i + 1}/{n}\n{pbar((i + 1) * 100 / n)} {(i + 1) * 100 / n:.0f}%\n{sysline()}')
             if not pics:
                 raise RuntimeError('screenshot edukkan pattiyilla')
-            await c.send_media_group(chat, [InputMediaPhoto(p, caption=(f'{fname}' if k == 0 else '') + f'\n⏱ {tt}')
-                                            for k, (p, tt) in enumerate(pics)])
+            await tg_retry(lambda: c.send_media_group(chat, [InputMediaPhoto(p, caption=(f'{fname}' if k == 0 else '') + f'\n⏱ {tt}')
+                                            for k, (p, tt) in enumerate(pics)]))
             await edit(c, chat, mid, f'✅ {len(pics)} screenshots ayachu: {fname}')
             return
 
@@ -2295,9 +2316,9 @@ async def run_tool(job):
                               '-vf', "scale='min(1280,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
                               '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-sn',
                               '-movflags', '+faststart', out], timeout=900, live=L(f'🎞 {ln} sec sample (H.264 encode)', out, ln))
-            await c.send_video(chat, out, caption=f'🎞 Sample ({ln}s) · {fname}', supports_streaming=True,
+            await tg_retry(lambda: c.send_video(chat, out, caption=f'🎞 Sample ({ln}s) · {fname}', supports_streaming=True,
                                file_name=os.path.basename(out),
-                               progress=as_fn(Progress(c, chat, mid, os.path.basename(out), '📤 Uploading')))
+                               progress=as_fn(Progress(c, chat, mid, os.path.basename(out), '📤 Uploading'))))
             await edit(c, chat, mid, f'✅ Sample ayachu: {fname}')
             return
 
@@ -2323,9 +2344,9 @@ async def run_tool(job):
                     await run_ff(['-i', path, '-map', f'0:{kind}:{k}', f'-c:{kind}', cc,
                                   *(['-vn', '-sn'] if kind == 'a' else ['-vn', '-an']), out], timeout=1800,
                                  live=L(f'📤 Extract {sent + 1}/{len(ka) + len(ks)}: {lab}{oe}', out))
-                    await c.send_document(chat, out, file_name=os.path.basename(out), force_document=True,
+                    await tg_retry(lambda: c.send_document(chat, out, file_name=os.path.basename(out), force_document=True,
                                           caption=f'{"🔊" if kind == "a" else "💬"} {track_label(st)}',
-                                          progress=as_fn(Progress(c, chat, mid, os.path.basename(out), '📤 Uploading')))
+                                          progress=as_fn(Progress(c, chat, mid, os.path.basename(out), '📤 Uploading'))))
                     os.remove(out)
                     sent += 1
             await edit(c, chat, mid, f'✅ {sent} track ayachu: {fname}')
@@ -2651,7 +2672,15 @@ async def tracks(req):
         if b.get('url'):
             return web.json_response({'ok': True, **(await probe_url(b['url']))})
         c = await get_client()
-        return web.json_response({'ok': True, **(await probe_av(c, b['chat_id'], int(b['message_id'])))})
+        try:
+            r_ = await probe_av(c, b['chat_id'], int(b['message_id']))
+        except FloodWait:
+            raise
+        except Exception:
+            traceback.print_exc()
+            await asyncio.sleep(2)
+            r_ = await probe_av(c, b['chat_id'], int(b['message_id']))
+        return web.json_response({'ok': True, **r_})
     except Exception as e:
         traceback.print_exc()
         return web.json_response({'ok': False, 'error': str(e)}, status=500)
