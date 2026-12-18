@@ -226,9 +226,13 @@ async def load_subs(c, job):
     import shutil
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-    msg = await c.get_messages(job['chat_id'], mid)
+    msg = await get_media_msg(c, job['chat_id'], mid)
+    if not msg:
+        raise RuntimeError('subtitle message kittiyilla')
     name = (msg.document.file_name if msg and msg.document else '') or 'sub.srt'
-    src = await c.download_media(msg, file_name=os.path.join(d, 'src_' + re.sub(r'[\\/]', '_', name)))
+    src = await c.download_media(msg.document.file_id if getattr(msg, 'fake', False) else msg,
+                                 file_name=os.path.join(d, 'src_' + re.sub(r'[\\/]', '_', name)))
+    await drop_sent(c, job['chat_id'], mid)
     if not name.lower().endswith('.zip'):
         return [src]
     out = []
@@ -649,11 +653,75 @@ async def fast_download(c, msg, path, prog):
     return path
 
 
+# ---- auto-delete (2026-12-18): a file the owner sent is deleted from the chat once it is downloaded.
+# Its file_id is kept in fids.json first, so a retry / resumed job can still download it after the delete.
+FIDS = os.path.join(BASE, 'fids.json')
+
+
+def _fids():
+    try:
+        return json.load(open(FIDS))
+    except Exception:
+        return {}
+
+
+def remember_media(chat, mid, msg):
+    media = msg.document or msg.video or msg.audio or msg.animation
+    if not media:
+        return
+    d = _fids()
+    d[f'{chat}:{mid}'] = {'file_id': media.file_id, 'size': getattr(media, 'file_size', 0) or 0,
+                          'name': getattr(media, 'file_name', '') or '', 'at': int(time.time())}
+    cut = time.time() - 7 * 86400
+    d = {k: v for k, v in d.items() if v.get('at', 0) > cut}
+    try:
+        json.dump(d, open(FIDS, 'w'))
+    except Exception:
+        traceback.print_exc()
+
+
+def remembered(chat, mid):
+    """stand-in message for a deleted one: .document with file_id / file_size / file_name."""
+    v = _fids().get(f'{chat}:{mid}')
+    if not v:
+        return None
+    from types import SimpleNamespace as NS
+    doc = NS(file_id=v['file_id'], file_size=v.get('size') or 0, file_name=v.get('name') or '')
+    return NS(document=doc, video=None, audio=None, animation=None, media=True, empty=False, fake=True)
+
+
+async def get_media_msg(c, chat, mid):
+    msg = None
+    try:
+        msg = await c.get_messages(chat, mid)
+    except Exception:
+        traceback.print_exc()
+    if msg and not msg.empty and msg.media:
+        remember_media(chat, mid, msg)
+        return msg
+    return remembered(chat, mid)
+
+
+async def drop_sent(c, chat, mid):
+    """delete the owner's own file message (private chat only) after it was downloaded."""
+    if not mid or not chat or int(chat) < 0:
+        return
+    try:
+        await c.delete_messages(chat, int(mid))
+    except Exception:
+        traceback.print_exc()
+
+
 async def fetch(c, chat, it, path, prog):
-    msg = await c.get_messages(chat, it['message_id'])
-    if not msg or msg.empty or not msg.media:
+    msg = await get_media_msg(c, chat, it['message_id'])
+    if not msg:
         raise RuntimeError('original message kittiyilla (delete aayo?)')
-    return await fast_download(c, msg, path, prog)
+    if getattr(msg, 'fake', False) and (msg.document.file_size or 0) < 20 * CHUNK:
+        out = await c.download_media(msg.document.file_id, file_name=path, progress=as_fn(prog))
+    else:
+        out = await fast_download(c, msg, path, prog)
+    await drop_sent(c, chat, it['message_id'])
+    return out
 
 
 live_mids = set()   # status messages of running/queued jobs: they carry a ❌ Cancel button
@@ -2139,6 +2207,8 @@ async def run_tool(job):
             for k in range(0, len(txt), 3900):
                 await c.send_message(chat, f'<pre>{html.escape(txt[k:k + 3900])}</pre>', parse_mode=ParseMode.HTML)
             await edit(c, chat, mid, f'✅ MediaInfo ayachu: {fname}')
+            if not it.get('url'):
+                await drop_sent(c, chat, it.get('message_id'))
             return
 
         if op == 'addaudio' and (job.get('extra') or []):
