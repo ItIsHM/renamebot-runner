@@ -7,7 +7,7 @@ from aiohttp import web, ClientSession, ClientTimeout
 from pyrogram import Client, raw
 from pyrogram.session import Session, Auth
 from pyrogram.file_id import FileId
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, InternalServerError, ServiceUnavailable
 from pyrogram.enums import ParseMode
 from PIL import Image
 
@@ -626,8 +626,17 @@ async def fast_download(c, msg, path, prog):
         async def part(se, start):
             cnt = min(per, n - start)
             for k in range(start, start + cnt):
-                r = await se.invoke(raw.functions.upload.GetFile(location=loc, offset=k * CHUNK, limit=CHUNK),
-                                    sleep_threshold=60)
+                # Telegram sometimes answers -503 Timeout / -500 on one chunk: retry that chunk (2026-12-19)
+                for tr_ in range(10):
+                    try:
+                        r = await se.invoke(raw.functions.upload.GetFile(location=loc, offset=k * CHUNK, limit=CHUNK),
+                                            sleep_threshold=60)
+                        break
+                    except (ServiceUnavailable, InternalServerError, asyncio.TimeoutError, OSError) as e_:
+                        if tr_ == 9:
+                            raise
+                        print('GetFile retry', k, tr_, e_)
+                        await asyncio.sleep(min(2 + tr_ * 3, 20))
                 if not isinstance(r, raw.types.upload.File):
                     raise RuntimeError('CDN redirect, not supported')
                 os.pwrite(fd, r.bytes, k * CHUNK)
@@ -2041,10 +2050,22 @@ async def head_file(c, chat, it, path, n=8):
 async def get_input(c, chat, mid, it, path, head):
     if os.path.exists(path + '.ok'):
         return path
-    if it.get('url'):
-        await url_download(it['url'], path, Progress(c, chat, mid, head, '🌐 Link-il ninn downloading'))
-    else:
-        await fetch(c, chat, it, path, Progress(c, chat, mid, head, '📥 Downloading'))
+    for att in range(3):  # whole download retried too (tools had no retry before 2026-12-19)
+        try:
+            if it.get('url'):
+                await url_download(it['url'], path, Progress(c, chat, mid, head, '🌐 Link-il ninn downloading'))
+            else:
+                await fetch(c, chat, it, path, Progress(c, chat, mid, head, '📥 Downloading'))
+            break
+        except FloodWait as fw:
+            await edit(c, chat, mid, f'📁 {head}\n\n⏳ Telegram flood wait: {hms(int(fw.value) + 5)} kazhinj thaane continue aakum…')
+            await asyncio.sleep(int(fw.value) + 5)
+        except Exception as e:
+            if att == 2 or isinstance(e, LinkHTTPError):
+                raise
+            traceback.print_exc()
+            await edit(c, chat, mid, f'📁 {head}\n\n⚠️ Download break aayi ({str(e)[:80]}). {att + 2}/3 try, 10s kazhinj veendum…')
+            await asyncio.sleep(10)
     open(path + '.ok', 'w').close()
     return path
 
