@@ -2570,6 +2570,49 @@ async def ub_start():
     return c
 
 
+V5BOT = 'FileToLinkV5Bot'
+V5_RE = re.compile(r'https?://[^\s<>"\']*/dl/\d+\?code=[A-Za-z0-9-]+')
+
+
+async def reaper_alive():
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=10)) as s:
+            async with s.get('https://f2l3.reaperzclub.dpdns.org/', allow_redirects=False) as r:
+                return r.status < 500
+    except Exception:
+        return False
+
+
+async def ask_link_bot(ub, botname, chat, mid, rx, wait):
+    last = 0
+    async for x in ub.get_chat_history(botname, limit=1):
+        last = x.id
+    if not last:
+        await ub.send_message(botname, '/start')
+        await asyncio.sleep(3)
+        async for x in ub.get_chat_history(botname, limit=1):
+            last = x.id
+    await ub.forward_messages(botname, chat, mid)
+    for _ in range(wait // 2):
+        await asyncio.sleep(2)
+        async for x in ub.get_chat_history(botname, limit=5):
+            if x.id <= last or x.outgoing:
+                continue
+            blob = (x.text or x.caption or '') + ' '
+            for e in (x.entities or []) + (x.caption_entities or []):
+                if getattr(e, 'url', None):
+                    blob += e.url + ' '
+            if x.reply_markup and getattr(x.reply_markup, 'inline_keyboard', None):
+                for row in x.reply_markup.inline_keyboard:
+                    for b in row:
+                        if b.url:
+                            blob += b.url + ' '
+            hits = rx.findall(blob)
+            if hits:
+                return list(dict.fromkeys(hits))
+    return []
+
+
 async def do_link(d):
     if d.get('raw'):
         print('LINKRAW', d['raw'], flush=True)
@@ -2599,40 +2642,24 @@ async def do_link(d):
             except Exception:
                 async for _ in ub.get_dialogs(limit=200):
                     pass
-            last = 0
-            async for x in ub.get_chat_history(REAPER, limit=1):
-                last = x.id
-            if not last:
-                await ub.send_message(REAPER, '/start')
-                await asyncio.sleep(3)
-                async for x in ub.get_chat_history(REAPER, limit=1):
-                    last = x.id
-            await ub.forward_messages(REAPER, chat, mid)
-            url = None
-            for _ in range(45):
-                await asyncio.sleep(2)
-                async for x in ub.get_chat_history(REAPER, limit=5):
-                    if x.id <= last or x.outgoing:
-                        continue
-                    blob = (x.text or x.caption or '') + ' '
-                    for e in (x.entities or []) + (x.caption_entities or []):
-                        if getattr(e, 'url', None):
-                            blob += e.url + ' '
-                    if x.reply_markup and getattr(x.reply_markup, 'inline_keyboard', None):
-                        for row in x.reply_markup.inline_keyboard:
-                            for b in row:
-                                if b.url:
-                                    blob += b.url + ' '
-                    hits = LINK_RE.findall(blob)
-                    if hits:
-                        url = next((h for h in hits if 'dl=1' in h), hits[0])
-                        break
-                if url:
-                    break
+            url, alt = None, None
+            if await reaper_alive():
+                try:
+                    hits = await ask_link_bot(ub, REAPER, chat, mid, LINK_RE, 90)
+                    url = next((h for h in hits if 'dl=1' in h), hits[0]) if hits else None
+                except Exception:
+                    traceback.print_exc()
+            if not url:
+                hits = await ask_link_bot(ub, V5BOT, chat, mid, V5_RE, 90)
+                fast = [h for h in hits if 'workers.dev' in h]
+                slow = [h for h in hits if 'workers.dev' not in h]
+                if fast or slow:
+                    url = (fast or slow)[0]
+                    alt = slow[0] if fast and slow else None
         if not url:
-            raise RuntimeError('Link bot reply cheythilla (90 s)')
+            raise RuntimeError('Link bots reply cheythilla')
         async with ClientSession(timeout=ClientTimeout(total=30)) as s:
-            async with s.post(LINK_API, json={'url': url, 'name': name, 'size': size},
+            async with s.post(LINK_API, json={'url': url, 'alt': alt, 'name': name, 'size': size},
                               headers={'X-Key': cfg['link_key']}) as r:
                 j = await r.json()
         txt = f'✅ <b>{html.escape(name)}</b>\n💾 {human(size)}\n⏳ 24 manikkoor valid\n\n⬇️ {j["page"]}'
