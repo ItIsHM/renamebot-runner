@@ -2593,6 +2593,7 @@ async def ask_link_bot(ub, botname, chat, mid, rx, wait):
         async for x in ub.get_chat_history(botname, limit=1):
             last = x.id
     await ub.forward_messages(botname, chat, mid)
+    joined = False
     for _ in range(wait // 2):
         await asyncio.sleep(2)
         async for x in ub.get_chat_history(botname, limit=5):
@@ -2610,6 +2611,18 @@ async def ask_link_bot(ub, botname, chat, mid, rx, wait):
             hits = rx.findall(blob)
             if hits:
                 return list(dict.fromkeys(hits))
+            if 'join' in blob.lower() and not joined:
+                # bot wants us in its channel first: join every t.me link it shows, then send the file again
+                for ch in dict.fromkeys(re.findall(r't\.me/([A-Za-z0-9_]{4,})', blob)):
+                    try:
+                        await ub.join_chat(ch)
+                    except Exception:
+                        traceback.print_exc()
+                joined = True
+                await asyncio.sleep(2)
+                last = x.id
+                await ub.forward_messages(botname, chat, mid)
+                break
     return []
 
 
