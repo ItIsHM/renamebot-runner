@@ -2555,7 +2555,7 @@ async def ulogin_step(req):
 
 
 # ---- /link (additive): userbot forwards the group file to @reaperfiletolinkbot, the link is wrapped behind our own page ----
-LINK_API = 'https://skmallu-link.bots-5e5.workers.dev/new'
+LINK_API = 'https://sk4mv.bots-5e5.workers.dev/new'
 REAPER = 'reaperfiletolinkbot'
 LINK_RE = re.compile(r'https?://[^\s<>"\']*reaperzclub[^\s<>"\']*')
 UB_LOCK = asyncio.Lock()
