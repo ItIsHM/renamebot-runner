@@ -2675,7 +2675,7 @@ async def do_link(d):
             async with s.post(LINK_API, json={'url': url, 'alt': alt, 'name': name, 'size': size},
                               headers={'X-Key': cfg['link_key']}) as r:
                 j = await r.json()
-        txt = f'✅ <b>{html.escape(name)}</b>\n💾 {human(size)}\n⏳ 24 manikkoor valid\n\n⬇️ {j["page"]}'
+        txt = f'✅ <b>{html.escape(name)}</b>\n💾 {human(size)}\n⏳ 24 manikkoor valid\n\n⬇️ {j["page"]}\n▶️ Watch: {j["page"].replace("/f/", "/w/")}'
         try:
             # sent by the userbot (a person) so the relay bot copies it to the user's DM
             # userbot is in SK4MV's ADMINS, so editing the loading message is relayed to the user as an edit
@@ -2688,7 +2688,7 @@ async def do_link(d):
             traceback.print_exc()
             from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
             await note.edit_text(txt, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⬇️ Download', url=j['page'])]]))
+                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⬇️ Download', url=j['page']), InlineKeyboardButton('▶️ Watch online', url=j['page'].replace('/f/', '/w/'))]]))
     except Exception as e:
         traceback.print_exc()
         try:
