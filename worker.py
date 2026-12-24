@@ -1930,14 +1930,14 @@ async def tg_retry(make, tries=3, what='upload'):
             await asyncio.sleep(10)
 
 
-async def send_out(c, chat, mid, out, name, cap, thumb, tpl=None, post=True):
+async def send_out(c, chat, mid, out, name, cap, thumb, tpl=None, post=True, head=None):
     """upload one finished file; over ~1.9 GB it is cut into parts (no re-encode), each under the 2 GB limit."""
     ext = os.path.splitext(out)[1]
     size = os.path.getsize(out)
     if size <= TG_MAX:
         fname = name + ext
         m = await tg_retry(lambda: c.send_document(chat, out, thumb=thumb, file_name=fname, caption=cap, parse_mode=ParseMode.HTML,
-                                  force_document=True, progress=as_fn(Progress(c, chat, mid, fname, '📤 Uploading'))))
+                                  force_document=True, progress=as_fn(Progress(c, chat, mid, head or fname, '📤 Uploading'))))
         if post:
             await autopost(c, m)
         return
@@ -1966,7 +1966,7 @@ async def send_out(c, chat, mid, out, name, cap, thumb, tpl=None, post=True):
             pcap = f'{pcap}\n\n📦 Part {i}/{len(parts)}' if pcap else f'<b>{html.escape(pname)}</b>'
             m = await tg_retry(lambda: c.send_document(chat, pth, thumb=thumb, file_name=pname + ext, caption=pcap,
                                       parse_mode=ParseMode.HTML, force_document=True,
-                                      progress=as_fn(Progress(c, chat, mid, pname + ext, '📤 Uploading'))))
+                                      progress=as_fn(Progress(c, chat, mid, (head + f'\n✂️ Part {i}/{len(parts)}') if head else pname + ext, '📤 Uploading'))))
             if post:
                 await autopost(c, m)
             os.remove(pth)
@@ -2224,6 +2224,7 @@ async def run_unzip(c, chat, mid, path, work, fname, thumb, it):
     """/unzip (2026-12-24): extract a zip, upload every file inside (folders opened, files only), one at a time
     so the disk holds the zip + one extracted file."""
     import zipfile
+    t_z = time.time()
     try:
         z = zipfile.ZipFile(path)
     except zipfile.BadZipFile:
@@ -2252,7 +2253,12 @@ async def run_unzip(c, chat, mid, path, work, fname, thumb, it):
         fmt = [[b0, None] for b0 in bases]
     total = sum(m.file_size for m in mem)
     n = len(mem)
-    await edit(c, chat, mid, f'📦 {fname}\n🗂 {n} files · {human(total)}\n\nOronnayi extract cheyth upload cheyyunnu…')
+    lst = '\n'.join(f'{k}. {fmt[k - 1][0] or bases[k - 1]} ({human(mem[k - 1].file_size)})' for k in range(1, min(n, 25) + 1))
+    if n > 25:
+        lst += f'\n… +{n - 25} files'
+    await edit(c, chat, mid, f'📦 {fname}\n✅ Download kazhinju\n🗂 {n} files · {human(total)}\n\n{lst}\n\nOronnayi extract cheyth upload cheyyunnu…')
+    await asyncio.sleep(3)
+    done_b = 0
     try:
         os.remove(path + '.ok')
     except OSError:
@@ -2268,13 +2274,29 @@ async def run_unzip(c, chat, mid, path, work, fname, thumb, it):
             nm = f'{stem} ({k}){ext}'; k += 1
         used.add(nm.lower())
         stem, ext = os.path.splitext(nm)
-        await edit(c, chat, mid, f'📦 {fname}\n🗂 {i}/{n} · ✅ {sent}{f" · ⚠️ {len(failed)}" if failed else ""}\n\n📂 Extracting: {nm}\n💾 {human(m.file_size)}')
+        hd = (f'{fname}\n🗂 File {i}/{n} · ✅ {sent} ayachu{f" · ⚠️ {len(failed)} fail" if failed else ""}'
+              f'\n📊 Motham: {human(done_b)} / {human(total)}\n📄 {nm} ({human(m.file_size)})')
+        view.update(main='', next='', last=0)
         out = os.path.join(work, 'x_' + str(i) + (ext if re.fullmatch(r'\.[A-Za-z0-9]{1,6}', ext or '') else ''))
         try:
+            xb = [0]
+
             def ex():
                 with z.open(m) as src, open(out, 'wb') as dst:
-                    shutil.copyfileobj(src, dst, 4 << 20)
-            await loop.run_in_executor(None, ex)
+                    while True:
+                        b0 = src.read(4 << 20)
+                        if not b0:
+                            break
+                        dst.write(b0)
+                        xb[0] += len(b0)
+            xp = Progress(c, chat, mid, hd, '📂 Extracting')
+            fut = loop.run_in_executor(None, ex)
+            while not fut.done():
+                await asyncio.wait([fut], timeout=2)
+                if not fut.done():
+                    await xp(xb[0], m.file_size)
+            await fut
+            await xp(m.file_size, m.file_size)
             cap = f'<b>{html.escape(stem)}</b>'
             if ocap:
                 try:
@@ -2282,8 +2304,9 @@ async def run_unzip(c, chat, mid, path, work, fname, thumb, it):
                     cap = await fill_tags(cc, out) or cap
                 except Exception:
                     traceback.print_exc()
-            await send_out(c, chat, mid, out, safe(stem), cap, thumb, ocap)
+            await send_out(c, chat, mid, out, safe(stem), cap, thumb, ocap, head=hd)
             sent += 1
+            done_b += m.file_size
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -2293,7 +2316,7 @@ async def run_unzip(c, chat, mid, path, work, fname, thumb, it):
             if os.path.exists(out):
                 os.remove(out)
     z.close()
-    msg = f'✅ Unzip kazhinju: {fname}\n📤 {sent}/{n} files ayachu'
+    msg = f'✅ Unzip kazhinju: {fname}\n📤 {sent}/{n} files ayachu · 💾 {human(done_b)}\n⌛ Motham samayam: {hms(time.time() - t_z)}'
     if failed:
         msg += '\n\n⚠️ Fail:\n' + '\n'.join(failed[:10])
     await edit(c, chat, mid, msg)
