@@ -2213,7 +2213,7 @@ def zip_names(names, tpl, clean):
           "let d='';process.stdin.on('data',x=>d+=x).on('end',()=>{const a=JSON.parse(d);"
           "process.stdout.write(JSON.stringify(a.names.map(f=>{const r={fileName:f,...parseSE(f),oldCaption:null};"
           "return [newFileName(r,a.clean,[]),buildCaption(a.tpl,r,a.clean,[])];})));});")
-    r = subprocess.run(['node', '--input-type=module', '-e', js], input=json.dumps({'names': names, 'tpl': tpl, 'clean': clean}).encode(),
+    r = subprocess.run([shutil.which('node') or '/usr/local/bin/node', '--input-type=module', '-e', js], input=json.dumps({'names': names, 'tpl': tpl, 'clean': clean}).encode(),
                        capture_output=True, timeout=60)
     if r.returncode:
         raise RuntimeError('caption: ' + r.stderr.decode()[-200:])
