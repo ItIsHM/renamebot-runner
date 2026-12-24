@@ -113,6 +113,73 @@ async def get_pool(c, dc):
         return ss
 
 
+# ---- fast upload (2026-12-24): pyrogram's save_file uses 1 media session x 4 workers and drops failed parts
+# silently. Big files now go over the home-DC session pool (PARTS sessions) x UP_W parallel parts each, with retries.
+UP_W = int(os.environ.get('RB_UP_W', '4'))
+_ORIG_SAVE = Client.save_file
+
+
+async def fast_save_file(self, path, file_id=None, file_part=0, progress=None, progress_args=()):
+    import math
+    if not isinstance(path, str) or file_id is not None or file_part or not os.path.isfile(path) \
+            or os.path.getsize(path) <= 10 * 1024 * 1024:
+        return await _ORIG_SAVE(self, path, file_id, file_part, progress, progress_args)
+    size = os.path.getsize(path)
+    PS = 512 * 1024
+    total = math.ceil(size / PS)
+    fid = self.rnd_id()
+    ss = await get_pool(self, await self.storage.dc_id())
+    nxt, done, err = [0], [0], []
+    fd = os.open(path, os.O_RDONLY)
+
+    async def w(se):
+        while not err:
+            k = nxt[0]
+            if k >= total:
+                return
+            nxt[0] += 1
+            chunk = os.pread(fd, PS, k * PS)
+            for tr in range(10):
+                try:
+                    ok = await se.invoke(raw.functions.upload.SaveBigFilePart(
+                        file_id=fid, file_part=k, file_total_parts=total, bytes=chunk), sleep_threshold=60)
+                    if ok:
+                        break
+                    raise RuntimeError('part not saved')
+                except FloodWait as fw:
+                    await asyncio.sleep(int(fw.value) + 1)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if tr == 9:
+                        err.append(e)
+                        return
+                    await asyncio.sleep(2 + tr)
+            done[0] += len(chunk)
+
+    async def tick():
+        while True:
+            await asyncio.sleep(1)
+            if progress:
+                try:
+                    await progress(min(done[0], size), size, *progress_args)
+                except Exception:
+                    pass
+    tk = asyncio.create_task(tick())
+    try:
+        await asyncio.gather(*[w(se) for se in ss for _ in range(UP_W)])
+    finally:
+        tk.cancel()
+        os.close(fd)
+    if err:
+        raise err[0]
+    if progress:
+        await progress(size, size, *progress_args)
+    return raw.types.InputFileBig(id=fid, parts=total, name=os.path.basename(path))
+
+Client.save_file = fast_save_file
+
+
 TAG_RE = re.compile(r'⟦(\w+)¦([c!]*)¦([^⟧]*)⟧')
 FFPROBE = os.path.join(BASE, 'bin', 'ffprobe')
 LANG = {'mal': 'Malayalam', 'tam': 'Tamil', 'tel': 'Telugu', 'kan': 'Kannada', 'hin': 'Hindi', 'eng': 'English',
