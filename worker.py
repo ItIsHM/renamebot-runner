@@ -2199,6 +2199,108 @@ async def shrink_video(src, out, target_mb, on_prog, mode='audio'):
     return vb
 
 
+FMT_JS = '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'  # front lib/format.js (gzip+b64), for /unzip per-file name + caption (2026-12-24)
+
+
+def zip_names(names, tpl, clean):
+    """[(new_name_with_ext, caption_markers)] via the front's own format.js (node)."""
+    import subprocess, base64 as _b, gzip as _g
+    fp = os.path.join(BASE, 'fmt.mjs')
+    src = _g.decompress(_b.b64decode(FMT_JS))
+    if not os.path.exists(fp) or open(fp, 'rb').read() != src:
+        open(fp, 'wb').write(src)
+    js = ("import { newFileName, buildCaption, parseSE } from " + json.dumps('file://' + fp) + ";"
+          "let d='';process.stdin.on('data',x=>d+=x).on('end',()=>{const a=JSON.parse(d);"
+          "process.stdout.write(JSON.stringify(a.names.map(f=>{const r={fileName:f,...parseSE(f),oldCaption:null};"
+          "return [newFileName(r,a.clean,[]),buildCaption(a.tpl,r,a.clean,[])];})));});")
+    r = subprocess.run(['node', '--input-type=module', '-e', js], input=json.dumps({'names': names, 'tpl': tpl, 'clean': clean}).encode(),
+                       capture_output=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError('caption: ' + r.stderr.decode()[-200:])
+    return json.loads(r.stdout)
+
+
+async def run_unzip(c, chat, mid, path, work, fname, thumb, it):
+    """/unzip (2026-12-24): extract a zip, upload every file inside (folders opened, files only), one at a time
+    so the disk holds the zip + one extracted file."""
+    import zipfile
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise RuntimeError('Ithu zip file alla / zip pottiyathaanu')
+    skip = lambda n: n.endswith('/') or '__MACOSX/' in n or os.path.basename(n) in ('.DS_Store', 'Thumbs.db', 'desktop.ini')
+    nat = lambda n: [int(x) if x.isdigit() else x.lower() for x in re.split(r'(\d+)', n)]
+    mem = sorted([m for m in z.infolist() if not m.is_dir() and not skip(m.filename) and m.file_size > 0], key=lambda m: nat(m.filename))
+    if not mem:
+        raise RuntimeError('Zip-il files onnum illa')
+    if any(m.flag_bits & 1 for m in mem):
+        raise RuntimeError('Zip password ittathaanu, extract cheyyan pattilla')
+    a = it.get('args') or {}
+    def dec(m):
+        raw = m.filename
+        if not (m.flag_bits & 0x800):  # cp437 names: try utf-8
+            try:
+                raw = raw.encode('cp437').decode('utf-8')
+            except Exception:
+                pass
+        return raw
+    bases = [os.path.basename(dec(m).replace('\\', '/')) or f'file{i}' for i, m in enumerate(mem, 1)]
+    try:
+        fmt = zip_names(bases, a.get('template'), bool(a.get('clean', True)))
+    except Exception:
+        traceback.print_exc()
+        fmt = [[b0, None] for b0 in bases]
+    total = sum(m.file_size for m in mem)
+    n = len(mem)
+    await edit(c, chat, mid, f'📦 {fname}\n🗂 {n} files · {human(total)}\n\nOronnayi extract cheyth upload cheyyunnu…')
+    try:
+        os.remove(path + '.ok')
+    except OSError:
+        pass
+    sent, failed, used = 0, [], set()
+    loop = asyncio.get_running_loop()
+    for i, m in enumerate(mem, 1):
+        base = fmt[i - 1][0] or bases[i - 1]
+        ocap = fmt[i - 1][1]
+        stem, ext = os.path.splitext(base)
+        k, nm = 2, base
+        while nm.lower() in used:
+            nm = f'{stem} ({k}){ext}'; k += 1
+        used.add(nm.lower())
+        stem, ext = os.path.splitext(nm)
+        await edit(c, chat, mid, f'📦 {fname}\n🗂 {i}/{n} · ✅ {sent}{f" · ⚠️ {len(failed)}" if failed else ""}\n\n📂 Extracting: {nm}\n💾 {human(m.file_size)}')
+        out = os.path.join(work, 'x_' + str(i) + (ext if re.fullmatch(r'\.[A-Za-z0-9]{1,6}', ext or '') else ''))
+        try:
+            def ex():
+                with z.open(m) as src, open(out, 'wb') as dst:
+                    shutil.copyfileobj(src, dst, 4 << 20)
+            await loop.run_in_executor(None, ex)
+            cap = f'<b>{html.escape(stem)}</b>'
+            if ocap:
+                try:
+                    cc = TAG_RE.sub(lambda mm: f'⟦{mm.group(1)}¦{mm.group(2).replace("c", "")}¦{mm.group(3)}⟧', ocap)
+                    cap = await fill_tags(cc, out) or cap
+                except Exception:
+                    traceback.print_exc()
+            await send_out(c, chat, mid, out, safe(stem), cap, thumb, ocap)
+            sent += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            traceback.print_exc()
+            failed.append(f'{nm}: {str(e)[-80:]}')
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+    z.close()
+    msg = f'✅ Unzip kazhinju: {fname}\n📤 {sent}/{n} files ayachu'
+    if failed:
+        msg += '\n\n⚠️ Fail:\n' + '\n'.join(failed[:10])
+    await edit(c, chat, mid, msg)
+    if not it.get('url'):
+        await drop_sent(c, chat, it.get('message_id'))
+
+
 async def run_tool(job):
     c = await get_client(fresh=True)
     chat, mid, op = job['chat_id'], job['status_msg_id'], job['op']
@@ -2212,12 +2314,12 @@ async def run_tool(job):
     os.makedirs(work, exist_ok=True)
     path = os.path.join(work, 'in' + ext)
     title = {'mediainfo': '🧾 MediaInfo', 'shots': '📸 Screenshots', 'sample': '🎞 Sample', 'extract': '📤 Extract',
-             'trim': '✂️ Trim', 'merge': '🔗 Merge', 'addaudio': '🔊 Add audio', 'upload': '⬆️ Link upload'}.get(op, op)
+             'trim': '✂️ Trim', 'merge': '🔗 Merge', 'addaudio': '🔊 Add audio', 'upload': '⬆️ Link upload', 'unzip': '📦 Unzip'}.get(op, op)
     state['batch'] = {'total': 1, 'i': 1, 'done': 0, 'failed': 0, 't0': time.time(), 'n0': 0}
     await edit(c, chat, mid, f'✅ Server online. {title} start cheyyunnu…\n📁 {head}')
     thumb = None
     try:
-        if op in ('trim', 'merge', 'addaudio', 'upload'):
+        if op in ('trim', 'merge', 'addaudio', 'upload', 'unzip'):
             try:
                 thumb = await make_thumb(c, job.get('thumb_file_id'))
             except Exception:
@@ -2270,6 +2372,9 @@ async def run_tool(job):
             await asyncio.gather(get_input(c, chat, mid, it, path, head), get_src())
             view.update(main='', next='', last=0)
         await get_input(c, chat, mid, it, path, head)
+        if op == 'unzip':
+            await run_unzip(c, chat, mid, path, work, fname, thumb, {**it, 'args': a})
+            return
         dur = await loop.run_in_executor(None, ff_duration, path)
         sinfo, _ = await loop.run_in_executor(None, src_info, path)
         H = [f'📁 {head}', sinfo] if sinfo else [f'📁 {head}']
