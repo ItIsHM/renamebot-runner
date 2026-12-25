@@ -790,10 +790,17 @@ async def drop_sent(c, chat, mid):
         traceback.print_exc()
 
 
-async def fetch(c, chat, it, path, prog):
+BOT_MAX = 2000 * 1024 * 1024  # bot upload limit
+
+
+async def fetch(c, chat, it, path, prog, max_size=None):
     msg = await get_media_msg(c, chat, it['message_id'])
     if not msg:
         raise RuntimeError('original message kittiyilla (delete aayo?)')
+    media = msg.document or msg.video or msg.audio or msg.animation
+    sz = getattr(media, 'file_size', 0) or 0
+    if max_size and sz > max_size:  # rename batch: >2 GB can't go back up, so don't even download (2026-12-25)
+        raise ValueError(f'2 GB-yil kooduthal ({human(sz)}), skip cheythu. Original msg delete cheythilla.')
     if getattr(msg, 'fake', False) and (msg.document.file_size or 0) < 20 * CHUNK:
         out = await c.download_media(msg.document.file_id, file_name=path, progress=as_fn(prog))
     else:
@@ -966,11 +973,11 @@ async def run_job(job):
                                 os.remove(path)
                     if not os.path.exists(path):
                         muxed.discard(i)
-                        await fetch(c, chat, it, path, Progress(c, chat, mid, head, '📥 Downloading'))
+                        await fetch(c, chat, it, path, Progress(c, chat, mid, head, '📥 Downloading'), BOT_MAX)
                     if i < total and (i + 1) not in pre:
                         pp = Progress(c, chat, mid, f'{i + 1}/{total}: {items[i]["file_name"]}', '📥 Downloading')
                         pp.muted = True
-                        pre[i + 1] = (asyncio.create_task(fetch(c, chat, items[i], tmp_path(i + 1), pp)), pp)
+                        pre[i + 1] = (asyncio.create_task(fetch(c, chat, items[i], tmp_path(i + 1), pp, BOT_MAX)), pp)
                     if i not in muxed and (subs or drop or tr):
                         sp = pick_sub(subs, it, zipped)
                         if tr:
@@ -1102,7 +1109,7 @@ async def run_job_par(job):
                         if not os.path.exists(path):
                             slots[key] = ('⏳ Download wait', 0, 0, 0)
                             async with dl_sem:
-                                await fetch(c, chat, it, path, SlotProg(slots, key, '📥'))
+                                await fetch(c, chat, it, path, SlotProg(slots, key, '📥'), BOT_MAX)
                             if subs or drop or tr:
                                 slots[key] = ('🎞 Subtitle', 0, 0, 0)
                                 sp = pick_sub(subs, it, zipped)
@@ -1121,9 +1128,9 @@ async def run_job_par(job):
                     except FloodWait as fw:
                         slots[key] = (f'⏳ Flood wait {int(fw.value)}s', 0, 0, 0)
                         await asyncio.sleep(int(fw.value) + 5)
-                    except Exception:
+                    except Exception as e:
                         traceback.print_exc()
-                        if att == 2:
+                        if att == 2 or isinstance(e, ValueError):
                             raise
                         await asyncio.sleep(10)
             res['done'] += 1
