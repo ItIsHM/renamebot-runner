@@ -116,6 +116,8 @@ async def get_pool(c, dc):
 # ---- fast upload (2026-12-24): pyrogram's save_file uses 1 media session x 4 workers and drops failed parts
 # silently. Big files now go over the home-DC session pool (PARTS sessions) x UP_W parallel parts each, with retries.
 UP_W = int(os.environ.get('RB_UP_W', '4'))
+GF_SEM = asyncio.Semaphore(int(os.environ.get('RB_GF_MAX', '8')))   # GetFile requests in flight, all files together
+UP_SEM = asyncio.Semaphore(int(os.environ.get('RB_UP_MAX', '8')))   # SaveBigFilePart in flight, all files together
 _ORIG_SAVE = Client.save_file
 
 
@@ -143,8 +145,9 @@ async def fast_save_file(self, path, file_id=None, file_part=0, progress=None, p
             chunk = os.pread(fd, PS, k * PS)
             for tr in range(10):
                 try:
-                    ok = await se.invoke(raw.functions.upload.SaveBigFilePart(
-                        file_id=fid, file_part=k, file_total_parts=total, bytes=chunk), sleep_threshold=60)
+                    async with UP_SEM:
+                        ok = await se.invoke(raw.functions.upload.SaveBigFilePart(
+                            file_id=fid, file_part=k, file_total_parts=total, bytes=chunk), sleep_threshold=60)
                     if ok:
                         break
                     raise RuntimeError('part not saved')
@@ -698,8 +701,9 @@ async def fast_download(c, msg, path, prog):
                 # Telegram sometimes answers -503 Timeout / -500 on one chunk: retry that chunk (2026-12-19)
                 for tr_ in range(10):
                     try:
-                        r = await se.invoke(raw.functions.upload.GetFile(location=loc, offset=k * CHUNK, limit=CHUNK),
-                                            sleep_threshold=60)
+                        async with GF_SEM:  # cap across ALL files: 3 parallel files x 6 parts hit FLOOD_WAIT nonstop (2026-12-25)
+                            r = await se.invoke(raw.functions.upload.GetFile(location=loc, offset=k * CHUNK, limit=CHUNK),
+                                                sleep_threshold=60)
                         break
                     except (ServiceUnavailable, InternalServerError, asyncio.TimeoutError, OSError) as e_:
                         if tr_ == 9:
