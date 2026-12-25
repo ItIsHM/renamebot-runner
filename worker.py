@@ -116,6 +116,7 @@ async def get_pool(c, dc):
 # ---- fast upload (2026-12-24): pyrogram's save_file uses 1 media session x 4 workers and drops failed parts
 # silently. Big files now go over the home-DC session pool (PARTS sessions) x UP_W parallel parts each, with retries.
 UP_W = int(os.environ.get('RB_UP_W', '4'))
+STATS = {'up_fw': 0, 'dl_fw': 0}
 GF_SEM = asyncio.Semaphore(int(os.environ.get('RB_GF_MAX', '8')))   # GetFile requests in flight, all files together
 UP_SEM = asyncio.Semaphore(int(os.environ.get('RB_UP_MAX', '8')))   # SaveBigFilePart in flight, all files together
 _ORIG_SAVE = Client.save_file
@@ -143,16 +144,21 @@ async def fast_save_file(self, path, file_id=None, file_part=0, progress=None, p
                 return
             nxt[0] += 1
             chunk = os.pread(fd, PS, k * PS)
-            for tr in range(10):
+            tr = -1
+            while True:
+                tr += 1
                 try:
                     async with UP_SEM:
                         ok = await se.invoke(raw.functions.upload.SaveBigFilePart(
-                            file_id=fid, file_part=k, file_total_parts=total, bytes=chunk), sleep_threshold=60)
+                            file_id=fid, file_part=k, file_total_parts=total, bytes=chunk), sleep_threshold=0)
                     if ok:
                         break
                     raise RuntimeError('part not saved')
-                except FloodWait as fw:
-                    await asyncio.sleep(int(fw.value) + 1)
+                except FloodWait as fw:  # wait OUTSIDE UP_SEM so other parts keep going (2026-12-25)
+                    STATS['up_fw'] += 1
+                    tr -= 1
+                    await asyncio.sleep(int(fw.value) + 0.2)
+                    continue
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -171,11 +177,14 @@ async def fast_save_file(self, path, file_id=None, file_part=0, progress=None, p
                 except Exception:
                     pass
     tk = asyncio.create_task(tick())
+    t0, fw0 = time.time(), STATS['up_fw']
     try:
         await asyncio.gather(*[w(se) for se in ss for _ in range(UP_W)])
     finally:
         tk.cancel()
         os.close(fd)
+        dt = max(time.time() - t0, 0.1)
+        print(f'[speed] UP {os.path.basename(path)[:50]} {size/1048576:.0f}MB {dt:.0f}s {size/1048576/dt:.1f}MB/s floodwaits={STATS["up_fw"]-fw0}', flush=True)
     if err:
         raise err[0]
     if progress:
@@ -699,12 +708,19 @@ async def fast_download(c, msg, path, prog):
             cnt = min(per, n - start)
             for k in range(start, start + cnt):
                 # Telegram sometimes answers -503 Timeout / -500 on one chunk: retry that chunk (2026-12-19)
-                for tr_ in range(10):
+                tr_ = -1
+                while True:
+                    tr_ += 1
                     try:
                         async with GF_SEM:  # cap across ALL files: 3 parallel files x 6 parts hit FLOOD_WAIT nonstop (2026-12-25)
                             r = await se.invoke(raw.functions.upload.GetFile(location=loc, offset=k * CHUNK, limit=CHUNK),
-                                                sleep_threshold=60)
+                                                sleep_threshold=0)
                         break
+                    except FloodWait as fw_:  # wait outside GF_SEM (2026-12-25)
+                        STATS['dl_fw'] += 1
+                        tr_ -= 1  # flood wait is not a failure
+                        await asyncio.sleep(int(fw_.value) + 0.2)
+                        continue
                     except (ServiceUnavailable, InternalServerError, asyncio.TimeoutError, OSError) as e_:
                         if tr_ == 9:
                             raise
@@ -719,8 +735,11 @@ async def fast_download(c, msg, path, prog):
                     raise RuntimeError('download part incomplete')
 
         tasks = [asyncio.create_task(part(se, k * per)) for k, se in enumerate(ss) if k * per < n]
+        t0_, fw0_ = time.time(), STATS['dl_fw']
         try:
             await asyncio.gather(*tasks)
+            dt_ = max(time.time() - t0_, 0.1)
+            print(f'[speed] DL {os.path.basename(path)[:50]} {size/1048576:.0f}MB {dt_:.0f}s {size/1048576/dt_:.1f}MB/s floodwaits={STATS["dl_fw"]-fw0_}', flush=True)
         except Exception:
             for t in tasks:
                 t.cancel()
