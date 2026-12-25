@@ -1044,6 +1044,142 @@ async def run_job(job):
         traceback.print_exc()
 
 
+# ---- parallel batch (2026-12-25, GitHub runner): one run for the whole batch, PAR_DL downloads and PAR_UP
+# uploads at the same time, the rest wait in queue. One status message lists every active file.
+PAR_DL = PAR_UP = 3
+
+
+class SlotProg:
+    def __init__(self, slots, key, phase):
+        self.slots, self.key, self.phase, self.t0 = slots, key, phase, time.time()
+        self.muted = True
+
+    async def __call__(self, cur, total):
+        self.slots[self.key] = (self.phase, cur, total, cur / max(time.time() - self.t0, 0.1))
+
+
+async def run_job_par(job):
+    global UP_W
+    UP_W = 2  # 3 uploads x 6 sessions x 2 parts in flight
+    c = await get_client(fresh=True)
+    chat, mid = job['chat_id'], job['status_msg_id']
+    items = job['items']
+    total = len(items)
+    t0 = time.time()
+    await edit(c, chat, mid, f'✅ Runner online. {total} files · {PAR_DL} download + {PAR_UP} upload orumich…')
+    thumb = None
+    try:
+        thumb = await make_thumb(c, job.get('thumb_file_id'))
+    except Exception as e:
+        await c.send_message(chat, f'⚠️ Thumbnail edukkan pattiyilla, thumbnail illathe ayakkunnu.\n{e}')
+    subs = []
+    drop = set(job.get('drop_subs') or [])
+    tr = bool(job.get('translate'))
+    if job.get('sub_msg_id'):
+        try:
+            subs = await load_subs(c, job)
+            if not subs:
+                await c.send_message(chat, '⚠️ Subtitle file-il .srt/.ass onnum kittiyilla, subtitle illathe ayakkunnu.')
+        except Exception as e:
+            await c.send_message(chat, f'⚠️ Subtitle edukkan pattiyilla, subtitle illathe ayakkunnu.\n{e}', parse_mode=ParseMode.DISABLED)
+    zipped = len(subs) > 1 or bool(subs and '.zip' in str(job.get('sub_name', '')).lower())
+    dl_sem, up_sem = asyncio.Semaphore(PAR_DL), asyncio.Semaphore(PAR_UP)
+    room = asyncio.Semaphore(PAR_DL + PAR_UP)  # files on disk at once (runner disk is small)
+    slots, res = {}, {'done': job.get('n_done', 0), 'failed': job.get('n_failed', 0), 'fin': 0}
+    skip = set(job.get('done_idx') or [])
+    state['batch'] = {'total': total, 'i': 0, 'done': res['done'], 'failed': res['failed'], 't0': t0, 'n0': 0}
+
+    async def one(i, it):
+        name = it['file_name']
+        path = os.path.join(TMP, f'f{i}_' + re.sub(r'[\\/]', '_', name))
+        key = f'{i}/{total}: {name}'
+        try:
+            async with room:
+                for att in range(3):
+                    try:
+                        if not os.path.exists(path):
+                            slots[key] = ('⏳ Download wait', 0, 0, 0)
+                            async with dl_sem:
+                                await fetch(c, chat, it, path, SlotProg(slots, key, '📥'))
+                            if subs or drop or tr:
+                                slots[key] = ('🎞 Subtitle', 0, 0, 0)
+                                sp = pick_sub(subs, it, zipped)
+                                if tr:
+                                    sp = await asyncio.get_running_loop().run_in_executor(None, translated_sub, path)
+                                if sp or drop:
+                                    await asyncio.get_running_loop().run_in_executor(None, mux, path, sp, job.get('sub_title') or 'Malayalam', drop)
+                        slots[key] = ('⏳ Upload wait', 0, 0, 0)
+                        async with up_sem:
+                            cap = await fill_tags(it.get('caption'), path)
+                            sent = await c.send_document(chat, path, thumb=thumb, file_name=name, caption=cap or None,
+                                                         parse_mode=ParseMode.HTML, force_document=True,
+                                                         progress=as_fn(SlotProg(slots, key, '📤')))
+                        await autopost(c, sent)
+                        break
+                    except FloodWait as fw:
+                        slots[key] = (f'⏳ Flood wait {int(fw.value)}s', 0, 0, 0)
+                        await asyncio.sleep(int(fw.value) + 5)
+                    except Exception:
+                        traceback.print_exc()
+                        if att == 2:
+                            raise
+                        await asyncio.sleep(10)
+            res['done'] += 1
+            job.setdefault('done_idx', []).append(i)
+        except Exception as e:
+            res['failed'] += 1
+            job.setdefault('done_idx', []).append(i)
+            try:
+                await c.send_message(chat, f'⚠️ Fail aayi: {name}\n{e}', parse_mode=ParseMode.DISABLED)
+            except Exception:
+                pass
+        finally:
+            slots.pop(key, None)
+            res['fin'] += 1
+            if os.path.exists(path):
+                os.remove(path)
+            job['n_done'], job['n_failed'] = res['done'], res['failed']
+            state['batch'].update(done=res['done'], failed=res['failed'], finished=res['fin'])
+            save_job(job)
+
+    async def ticker():
+        while True:
+            await asyncio.sleep(4)
+            lines = [f'📦 {res["fin"]}/{total} kazhinju · ✅ {res["done"]}' + (f' · ❌ {res["failed"]}' if res['failed'] else '')
+                     + f' · ⌛ {hms(time.time() - t0)}', '']
+            dl = up = 0
+            for k, (ph, cur, tot, sp) in list(slots.items()):
+                if tot:
+                    pct = cur * 100 / tot
+                    lines.append(f'{ph} {k}\n{pbar(pct, 12)} {pct:.0f}% · {human(cur)}/{human(tot)} · ⚡ {human(sp)}/s')
+                    if ph == '📥':
+                        dl += sp
+                    elif ph == '📤':
+                        up += sp
+                else:
+                    lines.append(f'{ph} · {k}')
+            waiting = total - res['fin'] - len(slots)
+            if waiting > 0:
+                lines.append(f'\n🕒 Queue-il {waiting} files')
+            lines.append(f'\n📥 {human(dl)}/s · 📤 {human(up)}/s\n{sysline()}')
+            state['speed'] = f'📥 {human(dl)}/s 📤 {human(up)}/s'
+            text = '\n'.join(lines)
+            state['progress'] = text
+            await edit(c, chat, mid, text[:4000])
+
+    tk = asyncio.create_task(ticker())
+    try:
+        await asyncio.gather(*[one(i, it) for i, it in enumerate(items, 1) if i not in skip])
+    finally:
+        tk.cancel()
+    shutil.rmtree(os.path.join(TMP, 'subs'), ignore_errors=True)
+    if thumb and os.path.exists(thumb):
+        os.remove(thumb)
+    d, f = res['done'], res['failed']
+    await edit(c, chat, mid, f'✅ {d} file{"s" if d != 1 else ""} rename aakki ayachu' + (f', {f} fail aayi' if f else '')
+               + f'.\n⌛ {hms(time.time() - t0)}')
+
+
 async def set_flag(active):
     if RUNNER:
         return
@@ -1076,7 +1212,7 @@ async def job_loop():
         live_mids.add(mid)
         try:
             kind = job.get('kind')
-            task = asyncio.create_task(run_convert(job) if kind == 'convert' else run_tool(job) if kind == 'tool' else run_job(job))
+            task = asyncio.create_task(run_convert(job) if kind == 'convert' else run_tool(job) if kind == 'tool' else run_job_par(job) if RUNNER and len(job.get('items') or []) > 1 else run_job(job))
             current.update(mid=mid, task=task)
             try:
                 await task
@@ -1230,6 +1366,27 @@ async def cancel_route(req):
             pass
         return web.json_response({'ok': True, 'was': 'queued'})
     return web.json_response({'ok': False, 'error': 'ee task ippo odunnilla'})
+
+
+
+async def clearq_route(req):
+    """front /cq (2026-12-25): drop every queued job (the running one keeps going)."""
+    if not authed(req):
+        return web.json_response({'error': 'forbidden'}, status=403)
+    b = await req.json()
+    n = 0
+    for mid in list(live_mids):
+        if mid == current['mid']:
+            continue
+        cancelled.add(mid)
+        live_mids.discard(mid)
+        n += 1
+        try:
+            c = await get_client()
+            await c.edit_message_text(int(b.get('chat_id')), mid, '❌ Queue clear cheythu (/cq).')
+        except Exception:
+            pass
+    return web.json_response({'ok': True, 'cleared': n, 'running': current['mid'] is not None})
 
 
 async def probe(req):
@@ -2975,7 +3132,7 @@ async def usage_route(req):
 
 async def main():
     app = web.Application(client_max_size=4 * 1024 * 1024)
-    app.add_routes([web.get('/health', health), web.post('/setup', setup), web.post('/job', job), web.get('/status', status), web.post('/probe', probe), web.post('/cancel', cancel_route), web.post('/tracks', tracks), web.post('/channel', channel), web.get('/ulogin', ulogin_page), web.get('/login/{k}', ulogin_page), web.post('/link', link_route), web.get('/usage', usage_route), web.post('/ulogin/{step}', ulogin_step)])
+    app.add_routes([web.get('/health', health), web.post('/setup', setup), web.post('/job', job), web.get('/status', status), web.post('/probe', probe), web.post('/cancel', cancel_route), web.post('/clearq', clearq_route), web.post('/tracks', tracks), web.post('/channel', channel), web.get('/ulogin', ulogin_page), web.get('/login/{k}', ulogin_page), web.post('/link', link_route), web.get('/usage', usage_route), web.post('/ulogin/{step}', ulogin_step)])
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, '0.0.0.0', 8080).start()
