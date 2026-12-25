@@ -1059,7 +1059,10 @@ async def run_job(job):
 
 # ---- parallel batch (2026-12-25, GitHub runner): one run for the whole batch, PAR_DL downloads and PAR_UP
 # uploads at the same time, the rest wait in queue. One status message lists every active file.
-PAR_DL = PAR_UP = 3
+# 3 downloads at once made Telegram throttle GetFile (3489 flood waits, 4.6 MB/s each); 1 at a time ran ~fast with
+# only 74 waits (run 51697923005). So: download one by one at full speed, upload up to 3 alongside. (2026-12-25)
+PAR_DL = int(os.environ.get('RB_PAR_DL', '1'))
+PAR_UP = int(os.environ.get('RB_PAR_UP', '3'))
 
 
 class SlotProg:
