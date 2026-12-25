@@ -2,7 +2,7 @@
 # The serverless bot POSTs a job here; this downloads each file over MTProto
 # (up to 2 GB), and re-uploads it with the new name + custom thumbnail,
 # editing a progress message in the bot as it goes.
-import asyncio, json, os, re, time, html, traceback, shutil
+import asyncio, json, os, re, sys, time, html, traceback, shutil
 from aiohttp import web, ClientSession, ClientTimeout
 from pyrogram import Client, raw
 from pyrogram.session import Session, Auth
@@ -125,6 +125,8 @@ async def fast_save_file(self, path, file_id=None, file_part=0, progress=None, p
             or os.path.getsize(path) <= 10 * 1024 * 1024:
         return await _ORIG_SAVE(self, path, file_id, file_part, progress, progress_args)
     size = os.path.getsize(path)
+    if size > 2000 * 1024 * 1024:  # bot limit; without this every part failed FILE_PARTS_INVALID with retries (2026-12-25)
+        raise ValueError(f'2 GB-yil kooduthal ({human(size)}), bot-inu upload cheyyan pattilla')
     PS = 512 * 1024
     total = math.ceil(size / PS)
     fid = self.rnd_id()
@@ -151,7 +153,7 @@ async def fast_save_file(self, path, file_id=None, file_part=0, progress=None, p
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    if tr == 9:
+                    if tr == 9 or getattr(e, 'CODE', None) == 400:
                         err.append(e)
                         return
                     await asyncio.sleep(2 + tr)
@@ -1005,7 +1007,7 @@ async def run_job(job):
                     await asyncio.sleep(wait)
                 except Exception:
                     attempt += 1
-                    if attempt == 3:
+                    if attempt == 3 or isinstance(sys.exc_info()[1], ValueError):
                         raise
                     traceback.print_exc()
                     for t, _ in pre.values():
